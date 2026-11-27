@@ -1,0 +1,10 @@
+# Compiled binaries and object files
+*.exe
+*.o
+*.obj
+
+# Local database file
+*.db
+
+# Output exports
+*.csv

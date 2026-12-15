@@ -3,7 +3,9 @@
 #include <string>
 #include <cstdlib>
 #include <ctime>
-#include "sqlite3.h"
+#include <cstdio>
+#include <mysql.h>
+#include <cstring>
 
 using namespace std;
 
@@ -440,14 +442,12 @@ private:
         if (year % 100 == 0) return false;
         return (year % 4 == 0);
     }
-
     static int daysInMonth(int y, int m) {
         int days[] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
         if (m == 2 && isLeap(y)) return 29;
         if (m >= 1 && m <= 12) return days[m];
         return 0;
     }
-
 public:
     static string getToday() {
         time_t t = time(nullptr);
@@ -528,17 +528,50 @@ public:
 };
 
 // ============================================================================
-// 6. DATABASE MANAGER (Simple SQLite Prepared Statements)
+// 6. DATABASE MANAGER (MySQL / MariaDB Connector-C)
 // ============================================================================
 class DatabaseManager {
 private:
-    sqlite3* db;
-    string dbName;
+    MYSQL* db;
+    string host, databaseName, username, password;
+    unsigned int port;
+
+    bool run(const string& sql) {
+        if (mysql_query(db, sql.c_str()) != 0) {
+            cerr << "MySQL error: " << mysql_error(db) << endl;
+            return false;
+        }
+        return true;
+    }
+
+    MYSQL_STMT* prepare(const string& sql) {
+        MYSQL_STMT* stmt = mysql_stmt_init(db);
+        if (!stmt || mysql_stmt_prepare(stmt, sql.c_str(), (unsigned long)sql.size()) != 0) {
+            cerr << "MySQL prepare error: " << (stmt ? mysql_stmt_error(stmt) : mysql_error(db)) << endl;
+            if (stmt) mysql_stmt_close(stmt);
+            return nullptr;
+        }
+        return stmt;
+    }
+
+    static void bindInteger(MYSQL_BIND& b, int* v) {
+        memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_LONG; b.buffer = v;
+    }
+    static void bindDouble(MYSQL_BIND& b, double* v) {
+        memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_DOUBLE; b.buffer = v;
+    }
+    static void bindString(MYSQL_BIND& b, string& v, unsigned long& n) {
+        memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_STRING; b.buffer = const_cast<char*>(v.c_str());
+        n = (unsigned long)v.size(); b.buffer_length = n; b.length = &n;
+    }
 
 public:
-    DatabaseManager(string databaseName = "expense_tracker.db") {
-        db = nullptr;
-        dbName = databaseName;
+    DatabaseManager(string database = "expense_tracker") : db(nullptr), host("localhost"), databaseName(database), username(""), password(""), port(8889) {
+        if (const char* v = getenv("EXPENSE_DB_HOST")) host = v;
+        if (const char* v = getenv("EXPENSE_DB_NAME")) databaseName = v;
+        if (const char* v = getenv("EXPENSE_DB_USER")) username = v;
+        if (const char* v = getenv("EXPENSE_DB_PASSWORD")) password = v;
+        if (const char* v = getenv("EXPENSE_DB_PORT")) port = (unsigned int)atoi(v);
     }
 
     ~DatabaseManager() {
@@ -547,17 +580,26 @@ public:
 
     bool open() {
         if (db != nullptr) return true;
-        int rc = sqlite3_open(dbName.c_str(), &db);
-        if (rc != SQLITE_OK) {
-            cerr << "SQLite open error: " << sqlite3_errmsg(db) << endl;
+        db = mysql_init(nullptr);
+        if (!db) { cerr << "MySQL initialization failed." << endl; return false; }
+        if (username.empty()) { cerr << "Set EXPENSE_DB_USER in your local .env file." << endl; return false; }
+        if (password.empty()) { cerr << "Set EXPENSE_DB_PASSWORD in your local .env file." << endl; return false; }
+        // MAMP's local MySQL server may not offer TLS; this is a loopback-only
+        // development connection, so allow the connector to use plain TCP.
+        my_bool sslEnforce = 0;
+        mysql_optionsv(db, MYSQL_OPT_SSL_ENFORCE, &sslEnforce);
+        if (!mysql_real_connect(db, host.c_str(), username.c_str(), password.c_str(), nullptr, port, nullptr, 0)) {
+            cerr << "MySQL connection error: " << (db ? mysql_error(db) : "mysql_init failed") << endl;
             return false;
         }
+        string sql = "CREATE DATABASE IF NOT EXISTS `" + databaseName + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci";
+        if (!run(sql) || mysql_select_db(db, databaseName.c_str()) != 0) { cerr << mysql_error(db) << endl; return false; }
         return true;
     }
 
     void close() {
         if (db != nullptr) {
-            sqlite3_close(db);
+            mysql_close(db);
             db = nullptr;
         }
     }
@@ -565,212 +607,65 @@ public:
     bool initTables() {
         if (!open()) return false;
 
-        string sqlUsers =
-            "CREATE TABLE IF NOT EXISTS users ("
-            "  user_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  username TEXT NOT NULL UNIQUE,"
-            "  password TEXT NOT NULL"
-            ");";
-
-        string sqlExpenses =
-            "CREATE TABLE IF NOT EXISTS expenses ("
-            "  expense_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  user_id INTEGER NOT NULL,"
-            "  amount REAL NOT NULL,"
-            "  category TEXT NOT NULL,"
-            "  expense_date TEXT NOT NULL,"
-            "  description TEXT NOT NULL"
-            ");";
-
-        string sqlBudgets =
-            "CREATE TABLE IF NOT EXISTS budgets ("
-            "  budget_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  user_id INTEGER NOT NULL,"
-            "  budget_year INTEGER NOT NULL,"
-            "  budget_month INTEGER NOT NULL,"
-            "  budget_amount REAL NOT NULL,"
-            "  UNIQUE(user_id, budget_year, budget_month)"
-            ");";
-
-        char* err = nullptr;
-        sqlite3_exec(db, sqlUsers.c_str(), nullptr, nullptr, &err);
-        sqlite3_exec(db, sqlExpenses.c_str(), nullptr, nullptr, &err);
-        sqlite3_exec(db, sqlBudgets.c_str(), nullptr, nullptr, &err);
-        if (err) sqlite3_free(err);
-        return true;
+        return run("CREATE TABLE IF NOT EXISTS users (user_id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(100) NOT NULL UNIQUE, password VARCHAR(255) NOT NULL) ENGINE=InnoDB") &&
+          run("CREATE TABLE IF NOT EXISTS expenses (expense_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, amount DECIMAL(12,2) NOT NULL, category VARCHAR(100) NOT NULL, expense_date DATE NOT NULL, description VARCHAR(500) NOT NULL, INDEX(user_id), FOREIGN KEY(user_id) REFERENCES users(user_id)) ENGINE=InnoDB") &&
+          run("CREATE TABLE IF NOT EXISTS budgets (budget_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, budget_year INT NOT NULL, budget_month INT NOT NULL, budget_amount DECIMAL(12,2) NOT NULL, UNIQUE KEY(user_id,budget_year,budget_month), FOREIGN KEY(user_id) REFERENCES users(user_id)) ENGINE=InnoDB");
     }
 
     bool registerUser(string username, string password, int& outUserId, string& errorMsg) {
         if (!open()) return false;
-
-        string sql = "INSERT INTO users (username, password) VALUES (?, ?);";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-            errorMsg = sqlite3_errmsg(db);
-            return false;
-        }
-
-        sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, password.c_str(), -1, SQLITE_TRANSIENT);
-
-        int rc = sqlite3_step(stmt);
-        if (rc != SQLITE_DONE) {
-            if (rc == SQLITE_CONSTRAINT) errorMsg = "Username already exists.";
-            else errorMsg = sqlite3_errmsg(db);
-            sqlite3_finalize(stmt);
-            return false;
-        }
-
-        outUserId = static_cast<int>(sqlite3_last_insert_rowid(db));
-        sqlite3_finalize(stmt);
-        return true;
+        MYSQL_STMT* s=prepare("INSERT INTO users(username,password) VALUES(?,?)"); if(!s)return false;
+        MYSQL_BIND b[2]{}; unsigned long n1=(unsigned long)username.size(),n2=(unsigned long)password.size(); bindString(b[0],username,n1);bindString(b[1],password,n2);
+        bool ok=mysql_stmt_bind_param(s,b)==0&&mysql_stmt_execute(s)==0;
+        if(ok)outUserId=(int)mysql_stmt_insert_id(s); else errorMsg=mysql_stmt_errno(s)==1062?"Username already exists.":mysql_stmt_error(s);
+        mysql_stmt_close(s);return ok;
     }
 
     bool loginUser(string username, string password, int& outUserId) {
         if (!open()) return false;
 
-        string sql = "SELECT user_id FROM users WHERE username = ? AND password = ?;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_text(stmt, 1, username.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 2, password.c_str(), -1, SQLITE_TRANSIENT);
-
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            outUserId = sqlite3_column_int(stmt, 0);
-            sqlite3_finalize(stmt);
-            return true;
-        }
-
-        sqlite3_finalize(stmt);
-        return false;
+        MYSQL_STMT*s=prepare("SELECT user_id FROM users WHERE username=? AND password=?");if(!s)return false;
+        MYSQL_BIND p[2]{};unsigned long a=username.size(),b=password.size();bindString(p[0],username,a);bindString(p[1],password,b);
+        int id=0;MYSQL_BIND r{};bindInteger(r,&id);bool ok=mysql_stmt_bind_param(s,p)==0&&mysql_stmt_execute(s)==0&&mysql_stmt_bind_result(s,&r)==0&&mysql_stmt_store_result(s)==0&&mysql_stmt_fetch(s)==0;if(ok)outUserId=id;mysql_stmt_close(s);return ok;
     }
 
     bool loadUserExpenses(int userId, ExpenseDLL& dll, CategoryList& categories) {
         if (!open()) return false;
-        dll.clear();
-
-        string sql = "SELECT expense_id, amount, category, expense_date, description "
-                     "FROM expenses WHERE user_id = ? ORDER BY expense_date ASC, expense_id ASC;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_int(stmt, 1, userId);
-
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            int id = sqlite3_column_int(stmt, 0);
-            double amount = sqlite3_column_double(stmt, 1);
-            string cat = (char*)sqlite3_column_text(stmt, 2);
-            string date = (char*)sqlite3_column_text(stmt, 3);
-            string desc = (char*)sqlite3_column_text(stmt, 4);
-
-            Expense exp(id, amount, cat, date, desc);
-            dll.addLast(exp);
-            categories.addCategory(cat);
-        }
-
-        sqlite3_finalize(stmt);
-        return true;
+        dll.clear(); MYSQL_STMT*s=prepare("SELECT expense_id,amount,category,DATE_FORMAT(expense_date,'%Y-%m-%d'),description FROM expenses WHERE user_id=? ORDER BY expense_date,expense_id");if(!s)return false;
+        MYSQL_BIND p{};bindInteger(p,&userId);if(mysql_stmt_bind_param(s,&p)||mysql_stmt_execute(s)){mysql_stmt_close(s);return false;}
+        int id=0;double amount=0;char cat[401]{},date[32]{},desc[2001]{};unsigned long lens[3]{};MYSQL_BIND r[5]{};bindInteger(r[0],&id);bindDouble(r[1],&amount);
+        char* bufs[]={cat,date,desc};unsigned long caps[]={400,31,2000};int cols[]={2,3,4};for(int j=0;j<3;j++){r[cols[j]].buffer_type=MYSQL_TYPE_STRING;r[cols[j]].buffer=bufs[j];r[cols[j]].buffer_length=caps[j];r[cols[j]].length=&lens[j];}if(mysql_stmt_bind_result(s,r)){mysql_stmt_close(s);return false;}mysql_stmt_store_result(s);
+        while(mysql_stmt_fetch(s)==0){Expense e(id,amount,cat,date,desc);dll.addLast(e);categories.addCategory(cat);}mysql_stmt_close(s);return true;
     }
 
     bool insertExpense(int userId, Expense& exp) {
         if (!open()) return false;
 
-        string sql = "INSERT INTO expenses (user_id, amount, category, expense_date, description) "
-                     "VALUES (?, ?, ?, ?, ?);";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_int(stmt, 1, userId);
-        sqlite3_bind_double(stmt, 2, exp.getAmount());
-        sqlite3_bind_text(stmt, 3, exp.getCategory().c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, exp.getDate().c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 5, exp.getDescription().c_str(), -1, SQLITE_TRANSIENT);
-
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            sqlite3_finalize(stmt);
-            return false;
-        }
-
-        int generatedId = static_cast<int>(sqlite3_last_insert_rowid(db));
-        exp.setId(generatedId);
-        sqlite3_finalize(stmt);
-        return true;
+        MYSQL_STMT*s=prepare("INSERT INTO expenses(user_id,amount,category,expense_date,description) VALUES(?,?,?, ?,?)");if(!s)return false;int uid=userId;double amt=exp.getAmount();string c=exp.getCategory(),d=exp.getDate(),x=exp.getDescription();MYSQL_BIND b[5]{};unsigned long n[3]={c.size(),d.size(),x.size()};bindInteger(b[0],&uid);bindDouble(b[1],&amt);bindString(b[2],c,n[0]);bindString(b[3],d,n[1]);bindString(b[4],x,n[2]);bool ok=!mysql_stmt_bind_param(s,b)&&!mysql_stmt_execute(s);if(ok)exp.setId((int)mysql_stmt_insert_id(s));else cerr<<mysql_stmt_error(s)<<endl;mysql_stmt_close(s);return ok;
     }
 
     bool updateExpense(int userId, Expense exp) {
         if (!open()) return false;
 
-        string sql = "UPDATE expenses SET amount = ?, category = ?, expense_date = ?, description = ? "
-                     "WHERE expense_id = ? AND user_id = ?;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_double(stmt, 1, exp.getAmount());
-        sqlite3_bind_text(stmt, 2, exp.getCategory().c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 3, exp.getDate().c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, exp.getDescription().c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 5, exp.getId());
-        sqlite3_bind_int(stmt, 6, userId);
-
-        bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-        sqlite3_finalize(stmt);
-        return success;
+        MYSQL_STMT*s=prepare("UPDATE expenses SET amount=?,category=?,expense_date=?,description=? WHERE expense_id=? AND user_id=?");if(!s)return false;double a=exp.getAmount();string c=exp.getCategory(),d=exp.getDate(),x=exp.getDescription();int id=exp.getId();MYSQL_BIND b[6]{};unsigned long n[3]={c.size(),d.size(),x.size()};bindDouble(b[0],&a);bindString(b[1],c,n[0]);bindString(b[2],d,n[1]);bindString(b[3],x,n[2]);bindInteger(b[4],&id);bindInteger(b[5],&userId);bool ok=!mysql_stmt_bind_param(s,b)&&!mysql_stmt_execute(s);mysql_stmt_close(s);return ok;
     }
 
     bool deleteExpense(int userId, int expenseId) {
         if (!open()) return false;
 
-        string sql = "DELETE FROM expenses WHERE expense_id = ? AND user_id = ?;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_int(stmt, 1, expenseId);
-        sqlite3_bind_int(stmt, 2, userId);
-
-        bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-        sqlite3_finalize(stmt);
-        return success;
+        MYSQL_STMT*s=prepare("DELETE FROM expenses WHERE expense_id=? AND user_id=?");if(!s)return false;MYSQL_BIND b[2]{};bindInteger(b[0],&expenseId);bindInteger(b[1],&userId);bool ok=!mysql_stmt_bind_param(s,b)&&!mysql_stmt_execute(s);mysql_stmt_close(s);return ok;
     }
 
     bool setBudget(int userId, int year, int month, double amount) {
         if (!open()) return false;
 
-        string sql = "INSERT OR REPLACE INTO budgets (user_id, budget_year, budget_month, budget_amount) "
-                     "VALUES (?, ?, ?, ?);";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_int(stmt, 1, userId);
-        sqlite3_bind_int(stmt, 2, year);
-        sqlite3_bind_int(stmt, 3, month);
-        sqlite3_bind_double(stmt, 4, amount);
-
-        bool success = (sqlite3_step(stmt) == SQLITE_DONE);
-        sqlite3_finalize(stmt);
-        return success;
+        MYSQL_STMT*s=prepare("INSERT INTO budgets(user_id,budget_year,budget_month,budget_amount) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE budget_amount=VALUES(budget_amount)");if(!s)return false;MYSQL_BIND b[4]{};bindInteger(b[0],&userId);bindInteger(b[1],&year);bindInteger(b[2],&month);bindDouble(b[3],&amount);bool ok=!mysql_stmt_bind_param(s,b)&&!mysql_stmt_execute(s);mysql_stmt_close(s);return ok;
     }
 
     bool getBudget(int userId, int year, int month, double& outAmount) {
         if (!open()) return false;
 
-        string sql = "SELECT budget_amount FROM budgets WHERE user_id = ? AND budget_year = ? AND budget_month = ?;";
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-
-        sqlite3_bind_int(stmt, 1, userId);
-        sqlite3_bind_int(stmt, 2, year);
-        sqlite3_bind_int(stmt, 3, month);
-
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            outAmount = sqlite3_column_double(stmt, 0);
-            sqlite3_finalize(stmt);
-            return true;
-        }
-
-        outAmount = 0.0;
-        sqlite3_finalize(stmt);
-        return false;
+        MYSQL_STMT*s=prepare("SELECT budget_amount FROM budgets WHERE user_id=? AND budget_year=? AND budget_month=?");if(!s)return false;MYSQL_BIND p[3]{};bindInteger(p[0],&userId);bindInteger(p[1],&year);bindInteger(p[2],&month);double val=0;MYSQL_BIND r{};bindDouble(r,&val);bool ok=!mysql_stmt_bind_param(s,p)&&!mysql_stmt_execute(s)&&!mysql_stmt_bind_result(s,&r)&&!mysql_stmt_store_result(s)&&mysql_stmt_fetch(s)==0;outAmount=ok?val:0;mysql_stmt_close(s);return ok;
     }
 };
 
@@ -907,7 +802,7 @@ void clearBuffer() {
 }
 
 // ============================================================================
-// 9. MAIN INTERACTIVE PROGRAM (Pure iostream + Data Structures + SQLite)
+// 9. MAIN INTERACTIVE PROGRAM (Pure iostream + Data Structures + MySQL)
 // ============================================================================
 int main() {
     DatabaseManager db;
@@ -925,7 +820,7 @@ int main() {
 
     cout << "====================================================\n";
     cout << "      PERSONAL EXPENSE TRACKING SYSTEM (C++)        \n";
-    cout << "   [OOP | SLL | DLL | STACK | FILE I/O | SQLITE]    \n";
+    cout << "   [OOP | SLL | DLL | STACK | FILE I/O | MYSQL]    \n";
     cout << "====================================================\n";
 
     // --- Authentication Loop ---

@@ -5,6 +5,8 @@
 
 # Local database file
 *.db
+db_config.ini
+.env
 
 # Output exports
 *.csv

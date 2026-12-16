@@ -554,13 +554,13 @@ private:
         return stmt;
     }
 
-    static void bindInteger(MYSQL_BIND& b, int* v) {
+    void bindInteger(MYSQL_BIND& b, int* v) {
         memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_LONG; b.buffer = v;
     }
-    static void bindDouble(MYSQL_BIND& b, double* v) {
+    void bindDouble(MYSQL_BIND& b, double* v) {
         memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_DOUBLE; b.buffer = v;
     }
-    static void bindString(MYSQL_BIND& b, string& v, unsigned long& n) {
+    void bindString(MYSQL_BIND& b, string& v, unsigned long& n) {
         memset(&b, 0, sizeof(b)); b.buffer_type = MYSQL_TYPE_STRING; b.buffer = const_cast<char*>(v.c_str());
         n = (unsigned long)v.size(); b.buffer_length = n; b.length = &n;
     }
@@ -609,7 +609,7 @@ public:
 
         return run("CREATE TABLE IF NOT EXISTS users (user_id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(100) NOT NULL UNIQUE, password VARCHAR(255) NOT NULL) ENGINE=InnoDB") &&
           run("CREATE TABLE IF NOT EXISTS expenses (expense_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, amount DECIMAL(12,2) NOT NULL, category VARCHAR(100) NOT NULL, expense_date DATE NOT NULL, description VARCHAR(500) NOT NULL, INDEX(user_id), FOREIGN KEY(user_id) REFERENCES users(user_id)) ENGINE=InnoDB") &&
-          run("CREATE TABLE IF NOT EXISTS budgets (budget_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, budget_year INT NOT NULL, budget_month INT NOT NULL, budget_amount DECIMAL(12,2) NOT NULL, UNIQUE KEY(user_id,budget_year,budget_month), FOREIGN KEY(user_id) REFERENCES users(user_id)) ENGINE=InnoDB");
+          run("CREATE TABLE IF NOT EXISTS budgets (budget_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, budget_year INT NOT NULL, budget_month INT NOT NULL, budget_amount DECIMAL(12,2) NOT NULL, UNIQUE(user_id,budget_year,budget_month), FOREIGN KEY(user_id) REFERENCES users(user_id)) ENGINE=InnoDB");
     }
 
     bool registerUser(string username, string password, int& outUserId, string& errorMsg) {
